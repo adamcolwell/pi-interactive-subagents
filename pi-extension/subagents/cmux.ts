@@ -6,7 +6,7 @@ import { basename, dirname, join } from "node:path";
 
 const execFileAsync = promisify(execFile);
 
-export type MuxBackend = "cmux" | "tmux" | "zellij" | "wezterm";
+export type MuxBackend = "cmux" | "tmux" | "zellij" | "wezterm" | "herdr";
 
 const commandAvailability = new Map<string, boolean>();
 
@@ -43,7 +43,15 @@ function hasCommand(command: string): boolean {
 
 function muxPreference(): MuxBackend | null {
   const pref = (process.env.PI_SUBAGENT_MUX ?? "").trim().toLowerCase();
-  if (pref === "cmux" || pref === "tmux" || pref === "zellij" || pref === "wezterm") return pref;
+  if (
+    pref === "cmux" ||
+    pref === "tmux" ||
+    pref === "zellij" ||
+    pref === "wezterm" ||
+    pref === "herdr"
+  ) {
+    return pref;
+  }
   return null;
 }
 
@@ -63,6 +71,14 @@ function isWezTermRuntimeAvailable(): boolean {
   return !!process.env.WEZTERM_UNIX_SOCKET && hasCommand("wezterm");
 }
 
+/**
+ * herdr exports HERDR_ENV=1 and HERDR_PANE_ID into every process it manages.
+ * See https://herdr.dev/tui/docs/cli-reference/#environment-variables
+ */
+function isHerdrRuntimeAvailable(): boolean {
+  return !!(process.env.HERDR_PANE_ID || process.env.HERDR_ENV) && hasCommand("herdr");
+}
+
 export function isCmuxAvailable(): boolean {
   return isCmuxRuntimeAvailable();
 }
@@ -79,17 +95,26 @@ export function isWezTermAvailable(): boolean {
   return isWezTermRuntimeAvailable();
 }
 
+export function isHerdrAvailable(): boolean {
+  return isHerdrRuntimeAvailable();
+}
+
 export function getMuxBackend(): MuxBackend | null {
   const pref = muxPreference();
   if (pref === "cmux") return isCmuxRuntimeAvailable() ? "cmux" : null;
   if (pref === "tmux") return isTmuxRuntimeAvailable() ? "tmux" : null;
   if (pref === "zellij") return isZellijRuntimeAvailable() ? "zellij" : null;
   if (pref === "wezterm") return isWezTermRuntimeAvailable() ? "wezterm" : null;
+  if (pref === "herdr") return isHerdrRuntimeAvailable() ? "herdr" : null;
 
   if (isCmuxRuntimeAvailable()) return "cmux";
   if (isTmuxRuntimeAvailable()) return "tmux";
   if (isZellijRuntimeAvailable()) return "zellij";
   if (isWezTermRuntimeAvailable()) return "wezterm";
+  // herdr is checked last: its env vars survive nesting inside tmux/zellij, and the
+  // innermost multiplexer is the one that can show panes to the user. Set
+  // PI_SUBAGENT_MUX=herdr when herdr itself runs inside another multiplexer.
+  if (isHerdrRuntimeAvailable()) return "herdr";
   return null;
 }
 
@@ -111,7 +136,10 @@ export function muxSetupHint(): string {
   if (pref === "wezterm") {
     return "Start pi inside WezTerm.";
   }
-  return "Start pi inside cmux (`cmux pi`), tmux (`tmux new -A -s pi 'pi'`), zellij (`zellij --session pi`, then run `pi`), or WezTerm.";
+  if (pref === "herdr") {
+    return "Start pi inside herdr (`herdr`, then run `pi`).";
+  }
+  return "Start pi inside cmux (`cmux pi`), tmux (`tmux new -A -s pi 'pi'`), zellij (`zellij --session pi`, then run `pi`), WezTerm, or herdr (`herdr`, then run `pi`).";
 }
 
 function requireMuxBackend(): MuxBackend {
@@ -527,6 +555,156 @@ function createZellijSurface(name: string): string {
   return withZellijSurfaceLock(() => createZellijSurfaceUnlocked(name));
 }
 
+// ── herdr ──
+// CLI reference: https://herdr.dev/tui/docs/cli-reference/
+
+/** Viewport rows to assume for `herdr pane read` when herdr does not report them. */
+const HERDR_DEFAULT_VIEWPORT_ROWS = 80;
+
+/**
+ * Parse the new pane id from a `herdr pane split` response, e.g.
+ * `{"id":"cli:pane:split","result":{"pane":{"pane_id":"wE:p2", …}}}`.
+ * Returns null for error responses and malformed output.
+ */
+export function parseHerdrCreatedPaneId(output: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(output);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+
+  const result = (parsed as { result?: unknown }).result;
+  if (!result || typeof result !== "object") return null;
+
+  const pane = (result as { pane?: unknown }).pane;
+  if (!pane || typeof pane !== "object") return null;
+
+  const paneId = (pane as { pane_id?: unknown }).pane_id;
+  return nonEmptyString(paneId) && !/\s/.test(paneId) ? paneId : null;
+}
+
+function parseHerdrViewportRows(paneGetOutput: string): number | null {
+  try {
+    const rows = JSON.parse(paneGetOutput)?.result?.pane?.scroll?.viewport_rows;
+    return Number.isInteger(rows) && rows > 0 ? rows : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Rows to request from `herdr pane read` for `lines` lines of scrollback:
+ * the visible screen plus `lines` rows, matching tmux's `-S -lines`.
+ *
+ * The viewport rows must always be included. Until a pane has scrollback, herdr
+ * returns empty or partial (not the latest) rows for `--lines N` whenever N is
+ * smaller than the viewport (observed on herdr 0.7.4), and a pi TUI pane can
+ * go its whole life without scrolling.
+ */
+export function herdrReadRows(lines: number, viewportRows: number | null): number {
+  const viewport =
+    viewportRows !== null && Number.isInteger(viewportRows) && viewportRows > 0
+      ? viewportRows
+      : HERDR_DEFAULT_VIEWPORT_ROWS;
+  return Math.max(1, Math.floor(lines)) + viewport;
+}
+
+function herdrReadArgs(surface: string, lines: number, viewportRows: number | null): string[] {
+  return [
+    "pane",
+    "read",
+    surface,
+    "--source",
+    "recent-unwrapped",
+    "--lines",
+    String(herdrReadRows(lines, viewportRows)),
+  ];
+}
+
+/**
+ * Split a herdr pane and label the new pane with `name`.
+ *
+ * herdr only splits right/down. Left and up map to those because reordering
+ * needs `pane swap`, which moves focus onto the swapped pane.
+ */
+function createHerdrSplitPane(
+  name: string,
+  direction: "left" | "right" | "up" | "down",
+  fromSurface?: string,
+): string {
+  const args = ["pane", "split"];
+  if (fromSurface) args.push(fromSurface);
+  args.push(
+    "--direction",
+    direction === "left" || direction === "right" ? "right" : "down",
+    "--cwd",
+    process.cwd(),
+    "--no-focus",
+  );
+
+  const output = execFileSync("herdr", args, { encoding: "utf8" });
+  const paneId = parseHerdrCreatedPaneId(output);
+  if (!paneId) {
+    throw new Error(`Unexpected herdr pane split output: ${output.trim() || "(empty)"}`);
+  }
+
+  try {
+    execFileSync("herdr", ["pane", "rename", paneId, name], { encoding: "utf8" });
+  } catch {
+    // Optional — the pane label is cosmetic.
+  }
+
+  return paneId;
+}
+
+/**
+ * Return the split orientation for a new herdr subagent pane.
+ * Vertical splits are side by side; horizontal splits stack panes.
+ */
+export type HerdrSplitDirection = "right" | "down";
+
+export function herdrSplitDirectionForSpawn(spawnIndex: number): HerdrSplitDirection {
+  return spawnIndex % 2 === 0 ? "right" : "down";
+}
+
+/**
+ * Subagent panes created this session, oldest first. The first subagent splits
+ * the pi pane vertically; subsequent panes alternate vertical and horizontal
+ * splits of the newest live subagent pane, like a tiling window manager.
+ */
+let herdrSubagentPanes: string[] = [];
+let herdrSubagentSpawnCount = 0;
+
+function herdrPaneExists(surface: string): boolean {
+  try {
+    execFileSync("herdr", ["pane", "get", surface], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function createHerdrSubagentPane(name: string): string {
+  // Forget panes that are gone (closed by this extension when their subagent
+  // finished, by the user, or moved to another workspace).
+  herdrSubagentPanes = herdrSubagentPanes.filter(herdrPaneExists);
+  if (herdrSubagentPanes.length === 0) {
+    herdrSubagentSpawnCount = 0;
+  }
+
+  const newest = herdrSubagentPanes[herdrSubagentPanes.length - 1];
+  const direction = herdrSplitDirectionForSpawn(herdrSubagentSpawnCount);
+  const paneId = createHerdrSplitPane(name, direction, newest ?? process.env.HERDR_PANE_ID);
+  herdrSubagentPanes.push(paneId);
+  herdrSubagentSpawnCount += 1;
+  return paneId;
+}
+
 type CmuxFocusSnapshot = {
   surfaceRef?: string;
   paneRef?: string;
@@ -747,9 +925,12 @@ function createCmuxSplitSurface(
  * For cmux: the first call creates a right-split pane; subsequent calls add
  * tabs to that same pane (avoiding ever-narrower splits).
  * For zellij: chooses a tab-aware tiled or stacked placement.
+ * For herdr: splits alternate vertical (right) and horizontal (down), starting
+ * vertically for the first live subagent and targeting the newest live subagent
+ * pane. The sequence starts again when no subagent panes remain.
  * For tmux/wezterm: falls back to split behavior.
  *
- * Returns an identifier (`surface:42` in cmux, `%12` in tmux, `pane:7` in zellij, `42` in wezterm).
+ * Returns an identifier (`surface:42` in cmux, `%12` in tmux, `pane:7` in zellij, `42` in wezterm, `wE:p2` in herdr).
  */
 export function createSurface(name: string): string {
   const backend = getMuxBackend();
@@ -774,6 +955,10 @@ export function createSurface(name: string): string {
 
   if (backend === "zellij") {
     return createZellijSurface(name);
+  }
+
+  if (backend === "herdr") {
+    return createHerdrSubagentPane(name);
   }
 
   // On tmux, target the parent pi's pane so splits follow the agent, not the user's focus.
@@ -810,7 +995,7 @@ function createSurfaceInPane(name: string, pane: string): string {
 
 /**
  * Create a new split in the given direction from an optional source pane.
- * Returns an identifier (`surface:42` in cmux, `%12` in tmux, `pane:7` in zellij, `42` in wezterm).
+ * Returns an identifier (`surface:42` in cmux, `%12` in tmux, `pane:7` in zellij, `42` in wezterm, `wE:p2` in herdr).
  */
 export function createSurfaceSplit(
   name: string,
@@ -821,6 +1006,10 @@ export function createSurfaceSplit(
 
   if (backend === "cmux") {
     return createCmuxSplitSurface(name, direction, fromSurface).surface;
+  }
+
+  if (backend === "herdr") {
+    return createHerdrSplitPane(name, direction, fromSurface);
   }
 
   if (backend === "tmux") {
@@ -941,6 +1130,13 @@ export function renameCurrentTab(title: string): void {
     return;
   }
 
+  if (backend === "herdr") {
+    const tabId = process.env.HERDR_TAB_ID;
+    if (!tabId) throw new Error("HERDR_TAB_ID not set");
+    execFileSync("herdr", ["tab", "rename", tabId, title], { encoding: "utf8" });
+    return;
+  }
+
   // zellij: rename the agent's own pane, not the whole tab. In multi-pane layouts,
   // rename-tab clobbers the user's tab title whenever a subagent starts or /plan runs.
   // Closes #21.
@@ -996,6 +1192,15 @@ export function renameWorkspace(title: string): void {
     return;
   }
 
+  if (backend === "herdr") {
+    // Unlike zellij, herdr pane/tab ids are opaque and survive a workspace rename,
+    // so renaming only changes the sidebar label.
+    const workspaceId = process.env.HERDR_WORKSPACE_ID;
+    if (!workspaceId) throw new Error("HERDR_WORKSPACE_ID not set");
+    execFileSync("herdr", ["workspace", "rename", workspaceId, title], { encoding: "utf8" });
+    return;
+  }
+
   // Skip session rename for zellij. rename-session renames the socket file
   // but the ZELLIJ_SESSION_NAME env var in the parent process keeps the old
   // name, so all subsequent `zellij action ...` CLI calls fail with
@@ -1033,6 +1238,12 @@ export function sendCommand(surface: string, command: string): void {
     return;
   }
 
+  if (backend === "herdr") {
+    // Submits the text plus Enter in one request; send-text + send-keys enter is two.
+    execFileSync("herdr", ["pane", "run", surface, command], { encoding: "utf8" });
+    return;
+  }
+
   zellijActionSync(["write-chars", command], surface);
   zellijActionSync(["write", "13"], surface);
 }
@@ -1057,6 +1268,11 @@ export function sendEscape(surface: string): void {
     execFileSync("wezterm", ["cli", "send-text", "--pane-id", surface, "--no-paste", "\u001b"], {
       encoding: "utf8",
     });
+    return;
+  }
+
+  if (backend === "herdr") {
+    execFileSync("herdr", ["pane", "send-keys", surface, "esc"], { encoding: "utf8" });
     return;
   }
 
@@ -1132,6 +1348,13 @@ export function readScreen(surface: string, lines = 50): string {
     return tailLines(raw, lines);
   }
 
+  if (backend === "herdr") {
+    const info = execFileSync("herdr", ["pane", "get", surface], { encoding: "utf8" });
+    return execFileSync("herdr", herdrReadArgs(surface, lines, parseHerdrViewportRows(info)), {
+      encoding: "utf8",
+    });
+  }
+
   // Zellij 0.44+: use --pane-id flag + stdout instead of env var + temp file.
   // The ZELLIJ_PANE_ID env var doesn't reliably target other panes for dump-screen,
   // and --path may silently fail to create the file. Stdout capture is robust.
@@ -1177,6 +1400,18 @@ export async function readScreenAsync(surface: string, lines = 50): Promise<stri
     return tailLines(stdout, lines);
   }
 
+  if (backend === "herdr") {
+    const { stdout: info } = await execFileAsync("herdr", ["pane", "get", surface], {
+      encoding: "utf8",
+    });
+    const { stdout } = await execFileAsync(
+      "herdr",
+      herdrReadArgs(surface, lines, parseHerdrViewportRows(info)),
+      { encoding: "utf8" },
+    );
+    return stdout;
+  }
+
   // Zellij 0.44+: use --pane-id flag + stdout instead of env var + temp file.
   const paneId = zellijPaneId(surface);
   const { stdout } = await execFileAsync(
@@ -1209,6 +1444,11 @@ export function closeSurface(surface: string): void {
     execFileSync("wezterm", ["cli", "kill-pane", "--pane-id", surface], {
       encoding: "utf8",
     });
+    return;
+  }
+
+  if (backend === "herdr") {
+    execFileSync("herdr", ["pane", "close", surface], { encoding: "utf8" });
     return;
   }
 

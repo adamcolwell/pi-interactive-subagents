@@ -5,7 +5,7 @@ description: Run the integration test suite and verify all sessions end-to-end. 
 
 # Run Integration Tests
 
-Execute the integration test suite inside cmux, then introspect every spawned session to verify the full subagent lifecycle worked end-to-end.
+Execute the integration test suite inside the running multiplexer (cmux or herdr), then introspect every spawned session to verify the full subagent lifecycle worked end-to-end.
 
 ## Step 1: Preflight Checks
 
@@ -14,13 +14,14 @@ Verify the environment is ready:
 ```bash
 echo "CMUX_SOCKET_PATH=$CMUX_SOCKET_PATH"
 echo "TMUX=$TMUX"
+echo "HERDR_PANE_ID=$HERDR_PANE_ID"
 node --version
 ```
 
-- At least one of `CMUX_SOCKET_PATH` or `TMUX` must be set
+- At least one of `CMUX_SOCKET_PATH`, `TMUX`, or `HERDR_PANE_ID` must be set
 - Node 22+ required
 
-If neither mux is available, stop and tell the user to run inside cmux or tmux.
+If none is set, stop and tell the user to run inside cmux, tmux, or herdr.
 
 ## Step 2: Run Unit Tests
 
@@ -30,34 +31,40 @@ Run the fast unit tests first — if these fail, skip integration tests:
 cd /Users/haza/Projects/pi-interactive-subagents && node --test test/test.ts
 ```
 
-All 114 unit tests must pass. If any fail, stop and fix them before proceeding.
+Every unit test must pass (`ℹ fail 0`). If any fail, stop and fix them before proceeding.
 
 ## Step 3: Run Integration Tests
 
-Use cmux to run the integration tests in a dedicated surface so the main session stays responsive.
+Run the suite in a dedicated surface so the main session stays responsive. Set the command once, then follow the branch for the running multiplexer:
 
 ```bash
-SURFACE=$(cmux new-surface --type terminal | awk '{print $2}')
-sleep 0.5
-cmux send --surface $SURFACE 'cd /Users/haza/Projects/pi-interactive-subagents && node --test --test-concurrency=1 test/integration/mux-surface.test.ts test/integration/subagent-lifecycle.test.ts 2>&1; echo __TESTS_DONE_$?__\n'
+CMD='cd /Users/haza/Projects/pi-interactive-subagents && node --test --test-concurrency=1 test/integration/mux-surface.test.ts test/integration/subagent-lifecycle.test.ts'
 ```
 
 `--test-concurrency=1` is required: the focus-preservation test asserts global mux state and would race against parallel suites.
 
-Poll until the sentinel appears:
+In cmux:
 
 ```bash
-cmux read-screen --surface $SURFACE --lines 200
+SURFACE=$(cmux new-surface --type terminal | awk '{print $2}')
+sleep 0.5
+cmux send --surface $SURFACE "$CMD 2>&1; echo __TESTS_DONE_\$?__\n"
 ```
 
-Look for `__TESTS_DONE_0__` (success) or `__TESTS_DONE_1__` (failure). Poll every 15 seconds. Timeout after 10 minutes.
+Poll `cmux read-screen --surface $SURFACE --lines 200` for the sentinel. Once done, capture the output with `cmux read-screen --surface $SURFACE --scrollback --lines 500`, then close the surface with `cmux close-surface --surface $SURFACE`.
 
-Once done, capture the full output and close the surface:
+In herdr (output goes to a file; `--no-focus` leaves the user's focus where it was):
 
 ```bash
-cmux read-screen --surface $SURFACE --scrollback --lines 500
-cmux close-surface --surface $SURFACE
+LOG=$(mktemp)
+PANE=$(herdr tab create --cwd /Users/haza/Projects/pi-interactive-subagents --no-focus --label integration-tests | sed -E 's/.*"root_pane":\{[^}]*"pane_id":"([^"]+)".*/\1/')
+sleep 1
+herdr pane run $PANE "bash -c '$CMD > $LOG 2>&1; echo __TESTS_DONE_\$?__ >> $LOG'"
 ```
+
+Poll `grep -o '__TESTS_DONE_[0-9]*__' $LOG` for the sentinel. Once done, read the output with `cat $LOG`, then close the pane with `herdr pane close $PANE`.
+
+`__TESTS_DONE_0__` is success, `__TESTS_DONE_1__` is failure. Poll every 15 seconds. Timeout after 10 minutes.
 
 ### Expected results
 
@@ -66,7 +73,7 @@ cmux close-surface --surface $SURFACE
 | `mux-surface` | 8 | ~45s |
 | `subagent-lifecycle` | 7 | ~170s |
 
-All 15 tests must pass. If any fail, report the failure output and stop.
+All 15 tests must pass for every backend the harness detects (one `mux-surface [backend]` and `subagent-lifecycle [backend]` pair per backend). If any fail, report the failure output and stop.
 
 The long-running `keeps a long active tool call from surfacing false stalled status` test in `subagent-lifecycle` runs ~100s on its own — total wall time is ~3:30.
 
@@ -234,9 +241,9 @@ Print a final summary:
 ╭─────────────────────────────────────────────╮
 │ Integration Test Results                    │
 ├─────────────────────────────────────────────┤
-│ Unit tests:        114/114 ✅               │
-│ Mux surface:       8/8  ✅                  │
-│ Subagent lifecycle: 7/7  ✅                 │
+│ Unit tests:        all passing (ℹ fail 0) ✅     │
+│ Mux surface:       8/8 per backend ✅           │
+│ Subagent lifecycle: 7/7 per backend ✅          │
 │ Session validation: X sessions verified ✅  │
 │ Fork linkage:      verified ✅              │
 ╰─────────────────────────────────────────────╯

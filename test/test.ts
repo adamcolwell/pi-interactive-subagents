@@ -30,6 +30,10 @@ import {
   predictZellijSplitDirection,
   selectZellijPlacement,
   selectZellijStackPlacement,
+  isHerdrAvailable,
+  parseHerdrCreatedPaneId,
+  herdrReadRows,
+  herdrSplitDirectionForSpawn,
 } from "../pi-extension/subagents/cmux.ts";
 import {
   advanceStatusState,
@@ -2373,6 +2377,67 @@ describe("cmux.ts", () => {
     it("returns boolean based on WEZTERM_UNIX_SOCKET", () => {
       const result = isWezTermAvailable();
       assert.equal(typeof result, "boolean");
+    });
+  });
+
+  describe("isHerdrAvailable", () => {
+    it("returns boolean based on HERDR_PANE_ID / HERDR_ENV", () => {
+      const result = isHerdrAvailable();
+      assert.equal(typeof result, "boolean");
+    });
+  });
+
+  describe("parseHerdrCreatedPaneId", () => {
+    it("extracts the new pane id from a pane split response", () => {
+      const output = JSON.stringify({
+        id: "cli:pane:split",
+        result: {
+          pane: { pane_id: "wE:p2", tab_id: "wE:t1", workspace_id: "wE", focused: false },
+          type: "pane_info",
+        },
+      });
+      assert.equal(parseHerdrCreatedPaneId(output), "wE:p2");
+    });
+
+    it("returns null for error responses", () => {
+      const output = JSON.stringify({
+        error: { code: "pane_not_found", message: "pane not found" },
+        id: "cli:pane:split",
+      });
+      assert.equal(parseHerdrCreatedPaneId(output), null);
+    });
+
+    it("returns null for malformed output", () => {
+      assert.equal(parseHerdrCreatedPaneId(""), null);
+      assert.equal(parseHerdrCreatedPaneId("pane wE:p2 created"), null);
+      assert.equal(parseHerdrCreatedPaneId(JSON.stringify({ result: { pane: {} } })), null);
+      assert.equal(
+        parseHerdrCreatedPaneId(JSON.stringify({ result: { pane: { pane_id: 12 } } })),
+        null,
+      );
+    });
+  });
+
+  describe("herdrReadRows", () => {
+    it("requests the viewport plus the requested scrollback", () => {
+      assert.equal(herdrReadRows(5, 57), 62);
+      assert.equal(herdrReadRows(200, 12), 212);
+    });
+
+    it("falls back to herdr's default row count when the viewport is unknown", () => {
+      assert.equal(herdrReadRows(5, null), 85);
+      assert.equal(herdrReadRows(5, 0), 85);
+      assert.equal(herdrReadRows(5, 24.5), 85);
+    });
+  });
+
+  describe("herdrSplitDirectionForSpawn", () => {
+    it("alternates vertical and horizontal splits starting with vertical", () => {
+      assert.equal(herdrSplitDirectionForSpawn(0), "right");
+      assert.equal(herdrSplitDirectionForSpawn(1), "down");
+      assert.equal(herdrSplitDirectionForSpawn(2), "right");
+      assert.equal(herdrSplitDirectionForSpawn(3), "down");
+      assert.equal(herdrSplitDirectionForSpawn(4), "right");
     });
   });
 });

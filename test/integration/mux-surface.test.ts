@@ -9,8 +9,9 @@
  *   cmux bash -c 'npm run test:integration'
  *   tmux new 'npm run test:integration'
  *   zellij --session pi  # then run: npm run test:integration
+ *   herdr               # then run: npm run test:integration
  */
-import { describe, it, before, after } from "node:test";
+import { describe, it, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { unlinkSync } from "node:fs";
 import {
@@ -19,6 +20,7 @@ import {
   restoreBackend,
   createTestEnv,
   cleanupTestEnv,
+  closeTestSurfaces,
   createTrackedSurface,
   createTrackedSurfaceSplit,
   focusSurface,
@@ -45,7 +47,7 @@ const FOCUS_TEST_SHELL_READY_DELAY_MS = Number(process.env.PI_SUBAGENT_SHELL_REA
 
 if (backends.length === 0) {
   console.log("⚠️  No mux backend available — skipping mux-surface integration tests");
-  console.log("   Run inside cmux or tmux to enable these tests.");
+  console.log("   Run inside cmux, tmux, zellij, or herdr to enable these tests.");
 }
 
 for (const backend of backends) {
@@ -61,6 +63,10 @@ for (const backend of backends) {
     after(() => {
       cleanupTestEnv(env);
       restoreBackend(prevMux);
+    });
+
+    afterEach(() => {
+      closeTestSurfaces(env);
     });
 
     it("keeps focus on the active surface while creating and targeting subagent surfaces", async () => {

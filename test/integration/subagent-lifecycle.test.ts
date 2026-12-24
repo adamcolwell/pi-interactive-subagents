@@ -11,12 +11,13 @@
  * Run inside a supported multiplexer:
  *   cmux bash -c 'npm run test:integration'
  *   tmux new 'npm run test:integration'
+ *   herdr               # then run: npm run test:integration
  *
  * Configuration:
  *   PI_TEST_MODEL     — model for all pi sessions (default: anthropic/claude-haiku-4-5)
  *   PI_TEST_TIMEOUT   — per-test timeout in ms (default: 120000)
  */
-import { describe, it, before, after } from "node:test";
+import { describe, it, before, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import {
@@ -25,6 +26,7 @@ import {
   restoreBackend,
   createTestEnv,
   cleanupTestEnv,
+  closeTestSurfaces,
   createTrackedSurface,
   startPi,
   waitForScreen,
@@ -41,7 +43,7 @@ const backends = getAvailableBackends();
 
 if (backends.length === 0) {
   console.log("⚠️  No mux backend available — skipping subagent lifecycle integration tests");
-  console.log("   Run inside cmux or tmux to enable these tests.");
+  console.log("   Run inside cmux, tmux, zellij, or herdr to enable these tests.");
 }
 
 for (const backend of backends) {
@@ -57,6 +59,10 @@ for (const backend of backends) {
     after(() => {
       cleanupTestEnv(env);
       restoreBackend(prevMux);
+    });
+
+    afterEach(() => {
+      closeTestSurfaces(env);
     });
 
     // ── Basic spawn + completion ──

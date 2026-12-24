@@ -2,7 +2,7 @@
  * Integration test harness for pi-interactive-subagents.
  *
  * Provides utilities to:
- * - Detect available mux backends (cmux, tmux, zellij)
+ * - Detect available mux backends (cmux, tmux, zellij, herdr)
  * - Create isolated test environments with test agent definitions
  * - Start real pi sessions in mux surfaces
  * - Poll for file creation and screen output
@@ -89,7 +89,7 @@ export function getAvailableBackends(): MuxBackend[] {
   const backends: MuxBackend[] = [];
   const orig = process.env.PI_SUBAGENT_MUX;
 
-  for (const backend of ["cmux", "tmux", "zellij"] as MuxBackend[]) {
+  for (const backend of ["cmux", "tmux", "zellij", "herdr"] as MuxBackend[]) {
     process.env.PI_SUBAGENT_MUX = backend;
     try {
       if (getMuxBackend() === backend) backends.push(backend);
@@ -126,6 +126,25 @@ export function focusSurface(backend: MuxBackend, surface: string): void {
     return;
   }
 
+  if (backend === "herdr") {
+    const pane = JSON.parse(
+      execFileSync("herdr", ["pane", "get", surface], { encoding: "utf8" }),
+    ).result.pane;
+    execFileSync("herdr", ["workspace", "focus", pane.workspace_id], { encoding: "utf8" });
+    execFileSync("herdr", ["tab", "focus", pane.tab_id], { encoding: "utf8" });
+    // herdr has no focus-by-pane-id command. `agent focus` accepts pane ids but
+    // exits 1 with agent_not_found for plain shells, after focusing the pane.
+    try {
+      execFileSync("herdr", ["agent", "focus", surface], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      if (getFocusedSurface(backend) !== surface) throw error;
+    }
+    return;
+  }
+
   throw new Error(`Focus helpers are not implemented for ${backend}`);
 }
 
@@ -145,6 +164,13 @@ export function getFocusedSurface(backend: MuxBackend): string | null {
     } catch {
       return null;
     }
+  }
+
+  if (backend === "herdr") {
+    const snapshot = JSON.parse(
+      execFileSync("herdr", ["api", "snapshot"], { encoding: "utf8" }),
+    ).result.snapshot;
+    return snapshot.focused_pane_id ?? null;
   }
 
   throw new Error(`Focus helpers are not implemented for ${backend}`);
@@ -213,14 +239,24 @@ export function createTestEnv(backend: MuxBackend): TestEnv {
 }
 
 /**
- * Clean up all resources created during the test.
+ * Close every surface created so far. Called from afterEach so each test starts
+ * from a clean layout: tree-based multiplexers (herdr) otherwise halve the runner
+ * pane for every test that leaves its surface open.
  */
-export function cleanupTestEnv(env: TestEnv): void {
+export function closeTestSurfaces(env: TestEnv): void {
   for (const surface of env.surfaces) {
     try {
       closeSurface(surface);
     } catch {}
   }
+  env.surfaces = [];
+}
+
+/**
+ * Clean up all resources created during the test.
+ */
+export function cleanupTestEnv(env: TestEnv): void {
+  closeTestSurfaces(env);
   for (const file of env.tempFiles) {
     try {
       unlinkSync(file);
