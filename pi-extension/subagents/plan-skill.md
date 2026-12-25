@@ -103,7 +103,7 @@ Create todos tagged with: <name>`,
 
 **The user works with the planner.** It will clarify requirements lightly (1-2 rounds of questions, not a deep spec session), propose approaches, validate the design, run a premortem, write the plan, and create todos with mandatory code examples.
 
-When done, the user presses Ctrl+D and the plan + todos are returned to the main session.
+Once the plan and todos exist, the planner posts its summary and hands back on its own by calling `subagent_done`. Ctrl+D in the planner pane also returns to the main session at any point.
 
 ### The planner may spawn its own specialists
 

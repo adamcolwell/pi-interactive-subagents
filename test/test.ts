@@ -1011,6 +1011,21 @@ describe("subagent discovery", () => {
     );
   });
 
+  it("bundled planner hands back with subagent_done instead of asking the user to exit", () => {
+    // Interactive planners used to parrot a scripted "Exit this session (Ctrl+D)"
+    // closing line and then wait, never returning the plan to the main session.
+    // Read the tracked file directly: loadAgentDefaults would prefer a local override.
+    const planner = readFileSync(
+      fileURLToPath(new URL("../agents/planner.md", import.meta.url)),
+      "utf8",
+    );
+
+    assert.doesNotMatch(planner, /(ctrl|control)\s*\+\s*d/i);
+    assert.match(planner, /call `subagent_done`/);
+    // Rule 1 makes every phase wait for a reply; the hand-off phase must opt out.
+    assert.match(planner, /Phase 10 is the one phase that does not wait/);
+  });
+
   it("ignores invalid session-mode values", async () => {
     await withIsolatedAgentEnv(async ({ projectAgentsDir }) => {
       writeAgentFile(
